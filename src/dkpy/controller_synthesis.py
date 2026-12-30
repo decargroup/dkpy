@@ -9,7 +9,7 @@ __all__ = [
 
 import abc
 import warnings
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Literal, Optional, Tuple
 
 import control
 import cvxpy
@@ -18,6 +18,189 @@ import scipy.linalg
 import slycot
 
 from . import utilities
+
+FactorizationMethod = Literal[
+    "svd",
+    "lu",
+    "qr",
+    "cholesky",
+    "identity_left",
+    "identity_right",
+]
+_FACTORIZATION_METHODS: Tuple[str, ...] = (
+    "svd",
+    "lu",
+    "qr",
+    "cholesky",
+    "identity_left",
+    "identity_right",
+)
+
+
+def _validate_factorization_method(method: str) -> None:
+    """Validate the LMI change-of-variables factorization method name."""
+    if method not in _FACTORIZATION_METHODS:
+        raise ValueError(
+            "`factorization_method` must be one of "
+            f"{_FACTORIZATION_METHODS}; got {method!r}."
+        )
+
+
+def _split_change_of_variables(
+    X1: np.ndarray,
+    Y1: np.ndarray,
+    method: FactorizationMethod = "svd",
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Factor ``I - X1 @ Y1 = X2 @ Y2.T`` into nonsingular ``(X2, Y2)``.
+
+    Parameters
+    ----------
+    X1 : np.ndarray
+        Symmetric positive-definite LMI solution matrix ``X1``.
+    Y1 : np.ndarray
+        Symmetric positive-definite LMI solution matrix ``Y1`` satisfying
+        ``[[X1, I], [I, Y1]] > 0``.
+    method : Literal["svd", "lu", "qr", "cholesky", "identity_left", "identity_right"]
+        Factorization method used to split ``I - X1 @ Y1 = X2 @ Y2.T``.
+
+    Returns
+    -------
+    Tuple[np.ndarray, np.ndarray]
+        Invertible matrices ``(X2, Y2)`` satisfying ``X2 @ Y2.T == I - X1 @ Y1``.
+
+    Raises
+    ------
+    ValueError
+        If ``method`` is not a supported factorization method.
+    """
+    _validate_factorization_method(method)
+    n_x = X1.shape[0]
+    eye = np.eye(n_x)
+    Z = eye - X1 @ Y1
+    if method == "svd":
+        Q, s, Vt = scipy.linalg.svd(Z, full_matrices=True)
+        sqrt_s = np.sqrt(s)
+        X2 = Q @ np.diag(sqrt_s)
+        Y2 = Vt.T @ np.diag(sqrt_s)
+    elif method == "lu":
+        P_lu, L, U = scipy.linalg.lu(Z)
+        X2 = P_lu @ L
+        Y2 = U.T
+    elif method == "qr":
+        Q, R = scipy.linalg.qr(Z)
+        X2 = Q
+        Y2 = R.T
+    elif method == "cholesky":
+        X1_sym = 0.5 * (X1 + X1.T)
+        Y1_sym = 0.5 * (Y1 + Y1.T)
+        Y1_inv = scipy.linalg.solve(Y1_sym, eye, assume_a="pos")
+        schur = X1_sym - Y1_inv
+        schur = 0.5 * (schur + schur.T)
+        L = scipy.linalg.cholesky(schur, lower=True)
+        X2 = -L
+        Y2 = Y1_sym @ L
+    elif method == "identity_left":
+        X2 = eye
+        Y2 = Z.T
+    else:  # method == "identity_right"
+        X2 = Z
+        Y2 = eye
+    return X2, Y2
+
+
+def _reconstruct_controller(
+    P: control.StateSpace,
+    n_y: int,
+    n_u: int,
+    X1: np.ndarray,
+    Y1: np.ndarray,
+    An: np.ndarray,
+    Bn: np.ndarray,
+    Cn: np.ndarray,
+    Dn: np.ndarray,
+    factorization_method: FactorizationMethod = "svd",
+) -> Tuple[control.StateSpace, control.StateSpace, Dict[str, float]]:
+    """Reconstruct controller ``K`` and closed loop ``N`` from LMI variables."""
+    n_w = P.ninputs - n_u
+    n_z = P.noutputs - n_y
+    A = P.A
+    B2 = P.B[:, n_w:]
+    C2 = P.C[n_z:, :]
+    D22 = P.D[n_z:, n_w:]
+
+    X2, Y2 = _split_change_of_variables(X1, Y1, method=factorization_method)
+    M_left = np.block(
+        [
+            [
+                X2,
+                X1 @ B2,
+            ],
+            [
+                np.zeros((B2.shape[1], X2.shape[1])),
+                np.eye(B2.shape[1]),
+            ],
+        ]
+    )
+    M_middle = np.block(
+        [
+            [An, Bn],
+            [Cn, Dn],
+        ]
+    ) - np.block(
+        [
+            [X1 @ A @ Y1, np.zeros_like(Bn)],
+            [np.zeros_like(Cn), np.zeros_like(Dn)],
+        ]
+    )
+    M_right = np.block(
+        [
+            [
+                Y2.T,
+                np.zeros((Y2.T.shape[0], C2.shape[0])),
+            ],
+            [
+                C2 @ Y1,
+                np.eye(C2.shape[0]),
+            ],
+        ]
+    )
+    # Save condition numbers before inverting
+    cond_info = {
+        "cond_M_left": np.linalg.cond(M_left),
+        "cond_M_right": np.linalg.cond(M_right),
+    }
+    # Extract ``A_K``, ``B_K``, ``C_K``, and ``D_K``. If ``D22=0``, these
+    # are the controller state-space matrices. If not, there is one more
+    # step to do.
+    K_block = scipy.linalg.solve(M_right.T, scipy.linalg.solve(M_left, M_middle).T).T
+    n_x_c = An.shape[0]
+    A_K = K_block[:n_x_c, :n_x_c]
+    B_K = K_block[:n_x_c, n_x_c:]
+    C_K = K_block[n_x_c:, :n_x_c]
+    D_K = K_block[n_x_c:, n_x_c:]
+    # Compute controller state-space matrices if ``D22`` is nonzero.
+    if np.any(D22):
+        D_c = scipy.linalg.solve(np.eye(D_K.shape[0]) + D_K @ D22, D_K)
+        C_c = (np.eye(D_c.shape[0]) - D_c @ D22) @ C_K
+        B_c = B_K @ (np.eye(D22.shape[0]) - D22 @ D_c)
+        A_c = A_K - B_c @ scipy.linalg.solve(
+            np.eye(D22.shape[0]) - D22 @ D_c, D22 @ C_c
+        )
+    else:
+        D_c = D_K
+        C_c = C_K
+        B_c = B_K
+        A_c = A_K
+    # Create state-space object
+    K = control.StateSpace(
+        A_c,
+        B_c,
+        C_c,
+        D_c,
+        dt=0,
+    )
+    N = P.lft(K)
+    return K, N, cond_info
 
 
 class ControllerSynthesis(metaclass=abc.ABCMeta):
@@ -135,6 +318,14 @@ class HinfSynLmi(ControllerSynthesis):
     >>> gamma
     9.56
 
+    H-infinity controller synthesis with QR change-of-variables factorization
+
+    >>> K, N, gamma, info = dkpy.HinfSynLmi(
+    ...     factorization_method="qr",
+    ... ).synthesize(P, n_y, n_u)
+    >>> gamma
+    9.51
+
     H-infinity controller synthesis with MOSEK (simple settings)
 
     >>> K, N, gamma, info = dkpy.HinfSynLmi(
@@ -166,6 +357,7 @@ class HinfSynLmi(ControllerSynthesis):
         self,
         lmi_strictness: Optional[float] = None,
         solver_params: Optional[Dict[str, Any]] = None,
+        factorization_method: FactorizationMethod = "svd",
     ):
         """Instantiate :class:`HinfSynLmi`.
 
@@ -185,13 +377,36 @@ class HinfSynLmi(ControllerSynthesis):
             Notable keys are ``'solver'`` and ``'verbose'``. Additional keys
             used to set solver tolerances are solver-dependent. A definitive
             list can be found at [#solvers]_.
+        factorization_method : FactorizationMethod
+            Method used to factor ``I - X1 @ Y1 = X2 @ Y2.T`` when inverting
+            the LMI change of variables to recover the controller state-space
+            matrices. Options are:
+
+            - ``'svd'`` (default): Balanced singular value decomposition,
+              splitting singular values evenly between ``X2`` and ``Y2``.
+            - ``'lu'``: LU decomposition with partial pivoting
+              (``X2 = P @ L``, ``Y2 = U.T``).
+            - ``'qr'``: QR decomposition with orthogonal ``X2 = Q`` and
+              ``Y2 = R.T``.
+            - ``'cholesky'``: Cholesky decomposition of the symmetric
+              positive-definite Schur complement ``X1 - Y1^{-1} = L @ L.T``
+              (``X2 = -L``, ``Y2 = Y1 @ L``).
+            - ``'identity_left'``: ``X2 = I`` and ``Y2 = (I - X1 @ Y1).T``.
+            - ``'identity_right'``: ``X2 = I - X1 @ Y1`` and ``Y2 = I``.
+
+        Raises
+        ------
+        ValueError
+            If ``factorization_method`` is not one of the supported options.
 
         References
         ----------
         .. [#solvers] https://www.cvxpy.org/tutorial/advanced/index.html#setting-solver-options
         """
+        _validate_factorization_method(factorization_method)
         self.lmi_strictness = lmi_strictness
         self.solver_params = solver_params
+        self.factorization_method = factorization_method
 
     def synthesize(
         self,
@@ -222,6 +437,8 @@ class HinfSynLmi(ControllerSynthesis):
             else self.lmi_strictness
         )
         info["lmi_strictness"] = lmi_strictness
+        _validate_factorization_method(self.factorization_method)
+        info["factorization_method"] = self.factorization_method
         # Constants
         n_x = P.nstates
         n_w = P.ninputs - n_u
@@ -234,7 +451,6 @@ class HinfSynLmi(ControllerSynthesis):
         D11 = P.D[:n_z, :n_w]
         D12 = P.D[:n_z, n_w:]
         D21 = P.D[n_z:, :n_w]
-        D22 = P.D[n_z:, n_w:]
         # Variables
         An = cvxpy.Variable((n_x, n_x), name="An")
         Bn = cvxpy.Variable((n_x, n_y), name="Bn")
@@ -297,83 +513,19 @@ class HinfSynLmi(ControllerSynthesis):
         if isinstance(result, str) or (problem.status != "optimal"):
             return None, None, None, info
         # Extract controller
-        Q, s, Vt = scipy.linalg.svd(
-            np.eye(X1.shape[0]) - X1.value @ Y1.value,
-            full_matrices=True,
+        K, N, cond_info = _reconstruct_controller(
+            P=P,
+            n_y=n_y,
+            n_u=n_u,
+            X1=X1.value,
+            Y1=Y1.value,
+            An=An.value,
+            Bn=Bn.value,
+            Cn=Cn.value,
+            Dn=Dn.value,
+            factorization_method=self.factorization_method,
         )
-        X2 = Q @ np.diag(np.sqrt(s))
-        Y2 = Vt.T @ np.diag(np.sqrt(s))
-        M_left = np.block(
-            [
-                [
-                    X2,
-                    X1.value @ B2,
-                ],
-                [
-                    np.zeros((B2.shape[1], X2.shape[1])),
-                    np.eye(B2.shape[1]),
-                ],
-            ]
-        )
-        M_middle = np.block(
-            [
-                [An.value, Bn.value],
-                [Cn.value, Dn.value],
-            ]
-        ) - np.block(
-            [
-                [X1.value @ A @ Y1.value, np.zeros_like(Bn.value)],
-                [np.zeros_like(Cn.value), np.zeros_like(Dn.value)],
-            ]
-        )
-        M_right = np.block(
-            [
-                [
-                    Y2.T,
-                    np.zeros((Y2.T.shape[0], C2.shape[0])),
-                ],
-                [
-                    C2 @ Y1.value,
-                    np.eye(C2.shape[0]),
-                ],
-            ]
-        )
-        # Save condition numbers before inverting
-        info["cond_M_left"] = np.linalg.cond(M_left)
-        info["cond_M_right"] = np.linalg.cond(M_right)
-        # Extract ``A_K``, ``B_K``, ``C_K``, and ``D_K``. If ``D22=0``, these
-        # are the controller state-space matrices. If not, there is one more
-        # step to do.
-        K_block = scipy.linalg.solve(
-            M_right.T, scipy.linalg.solve(M_left, M_middle).T
-        ).T
-        n_x_c = An.shape[0]
-        A_K = K_block[:n_x_c, :n_x_c]
-        B_K = K_block[:n_x_c, n_x_c:]
-        C_K = K_block[n_x_c:, :n_x_c]
-        D_K = K_block[n_x_c:, n_x_c:]
-        # Compute controller state-space matrices if ``D22`` is nonzero.
-        if np.any(D22):
-            D_c = scipy.linalg.solve(np.eye(D_K.shape[0]) + D_K @ D22, D_K)
-            C_c = (np.eye(D_c.shape[0]) - D_c @ D22) @ C_K
-            B_c = B_K @ (np.eye(D22.shape[0]) - D22 @ D_c)
-            A_c = A_K - B_c @ scipy.linalg.solve(
-                np.eye(D22.shape[0]) - D22 @ D_c, D22 @ C_c
-            )
-        else:
-            D_c = D_K
-            C_c = C_K
-            B_c = B_K
-            A_c = A_K
-        # Create spate space object
-        K = control.StateSpace(
-            A_c,
-            B_c,
-            C_c,
-            D_c,
-            dt=0,
-        )
-        N = P.lft(K)
+        info.update(cond_info)
         return K, N, gamma.value.item(), info
 
 
@@ -408,6 +560,14 @@ class HinfSynLmiBisection(ControllerSynthesis):
     ... ).synthesize(P, n_y, n_u)
     >>> gamma
     9.51
+
+    H-infinity controller synthesis with LU change-of-variables factorization
+
+    >>> K, N, gamma, info = dkpy.HinfSynLmiBisection(
+    ...     factorization_method="lu",
+    ... ).synthesize(P, n_y, n_u)
+    >>> gamma
+    9.51
     """
 
     def __init__(
@@ -418,6 +578,7 @@ class HinfSynLmiBisection(ControllerSynthesis):
         initial_guess: float = 10,
         lmi_strictness: Optional[float] = None,
         solver_params: Optional[Dict[str, Any]] = None,
+        factorization_method: FactorizationMethod = "svd",
     ):
         """Instantiate :class:`HinfSynLmiBisection`.
 
@@ -445,17 +606,28 @@ class HinfSynLmiBisection(ControllerSynthesis):
             Notable keys are ``'solver'`` and ``'verbose'``. Additional keys
             used to set solver tolerances are solver-dependent. A definitive
             list can be found at [#solvers]_.
+        factorization_method : FactorizationMethod
+            Method used to factor ``I - X1 @ Y1 = X2 @ Y2.T`` when inverting
+            the LMI change of variables to recover the controller state-space
+            matrices. See :class:`HinfSynLmi` for a description of each option.
+
+        Raises
+        ------
+        ValueError
+            If ``factorization_method`` is not one of the supported options.
 
         References
         ----------
         .. [#solvers] https://www.cvxpy.org/tutorial/advanced/index.html#setting-solver-options
         """
+        _validate_factorization_method(factorization_method)
         self.bisection_atol = bisection_atol
         self.bisection_rtol = bisection_rtol
         self.max_iterations = max_iterations
         self.initial_guess = initial_guess
         self.lmi_strictness = lmi_strictness
         self.solver_params = solver_params
+        self.factorization_method = factorization_method
 
     def synthesize(
         self,
@@ -487,6 +659,8 @@ class HinfSynLmiBisection(ControllerSynthesis):
             else self.lmi_strictness
         )
         info["lmi_strictness"] = lmi_strictness
+        _validate_factorization_method(self.factorization_method)
+        info["factorization_method"] = self.factorization_method
         # Constants
         n_x = P.nstates
         n_w = P.ninputs - n_u
@@ -499,7 +673,6 @@ class HinfSynLmiBisection(ControllerSynthesis):
         D11 = P.D[:n_z, :n_w]
         D12 = P.D[:n_z, n_w:]
         D21 = P.D[n_z:, :n_w]
-        D22 = P.D[n_z:, n_w:]
         # Variables
         An = cvxpy.Variable((n_x, n_x), name="An")
         Bn = cvxpy.Variable((n_x, n_y), name="Bn")
@@ -639,81 +812,17 @@ class HinfSynLmiBisection(ControllerSynthesis):
         info["results"] = results
         info["iterations"] = n_iterations
         # Extract controller
-        Q, s, Vt = scipy.linalg.svd(
-            np.eye(X1.shape[0]) - X1.value @ Y1.value,
-            full_matrices=True,
+        K, N, cond_info = _reconstruct_controller(
+            P=P,
+            n_y=n_y,
+            n_u=n_u,
+            X1=X1.value,
+            Y1=Y1.value,
+            An=An.value,
+            Bn=Bn.value,
+            Cn=Cn.value,
+            Dn=Dn.value,
+            factorization_method=self.factorization_method,
         )
-        X2 = Q @ np.diag(np.sqrt(s))
-        Y2 = Vt.T @ np.diag(np.sqrt(s))
-        M_left = np.block(
-            [
-                [
-                    X2,
-                    X1.value @ B2,
-                ],
-                [
-                    np.zeros((B2.shape[1], X2.shape[1])),
-                    np.eye(B2.shape[1]),
-                ],
-            ]
-        )
-        M_middle = np.block(
-            [
-                [An.value, Bn.value],
-                [Cn.value, Dn.value],
-            ]
-        ) - np.block(
-            [
-                [X1.value @ A @ Y1.value, np.zeros_like(Bn.value)],
-                [np.zeros_like(Cn.value), np.zeros_like(Dn.value)],
-            ]
-        )
-        M_right = np.block(
-            [
-                [
-                    Y2.T,
-                    np.zeros((Y2.T.shape[0], C2.shape[0])),
-                ],
-                [
-                    C2 @ Y1.value,
-                    np.eye(C2.shape[0]),
-                ],
-            ]
-        )
-        # Save condition numbers before inverting
-        info["cond_M_left"] = np.linalg.cond(M_left)
-        info["cond_M_right"] = np.linalg.cond(M_right)
-        # Extract ``A_K``, ``B_K``, ``C_K``, and ``D_K``. If ``D22=0``, these
-        # are the controller state-space matrices. If not, there is one more
-        # step to do.
-        K_block = scipy.linalg.solve(
-            M_right.T, scipy.linalg.solve(M_left, M_middle).T
-        ).T
-        n_x_c = An.shape[0]
-        A_K = K_block[:n_x_c, :n_x_c]
-        B_K = K_block[:n_x_c, n_x_c:]
-        C_K = K_block[n_x_c:, :n_x_c]
-        D_K = K_block[n_x_c:, n_x_c:]
-        # Compute controller state-space matrices if ``D22`` is nonzero.
-        if np.any(D22):
-            D_c = scipy.linalg.solve(np.eye(D_K.shape[0]) + D_K @ D22, D_K)
-            C_c = (np.eye(D_c.shape[0]) - D_c @ D22) @ C_K
-            B_c = B_K @ (np.eye(D22.shape[0]) - D22 @ D_c)
-            A_c = A_K - B_c @ scipy.linalg.solve(
-                np.eye(D22.shape[0]) - D22 @ D_c, D22 @ C_c
-            )
-        else:
-            D_c = D_K
-            C_c = C_K
-            B_c = B_K
-            A_c = A_K
-        # Create spate space object
-        K = control.StateSpace(
-            A_c,
-            B_c,
-            C_c,
-            D_c,
-            dt=0,
-        )
-        N = P.lft(K)
+        info.update(cond_info)
         return K, N, gamma.value.item(), info
